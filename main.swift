@@ -9,44 +9,22 @@ import Darwin
 import CommonCrypto
 import ImageIO
 
-// MARK: - HTTP / MJPEG server
+// MARK: - HTTP / H.264 server
 
-final class StreamClient {
-    let connection: NWConnection
-    private var busy = false
-    private let lock = NSLock()
-
-    init(_ connection: NWConnection) { self.connection = connection }
-
-    func sendFrame(_ jpeg: Data) {
-        lock.lock()
-        if busy { lock.unlock(); return }
-        busy = true
-        lock.unlock()
-
-        var data = Data()
-        data.append("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".data(using: .utf8)!)
-        data.append(jpeg)
-        data.append("\r\n".data(using: .utf8)!)
-        connection.send(content: data, completion: .contentProcessed { [weak self] _ in
-            guard let self else { return }
-            self.lock.lock(); self.busy = false; self.lock.unlock()
-        })
-    }
-}
-
-final class AudioClient {
+final class WSClient {
     let connection: NWConnection
     private var pendingBytes = 0
     private let lock = NSLock()
     init(_ connection: NWConnection) { self.connection = connection }
-    func sendPCM(_ pcm: Data) {
+    func sendBinary(_ pcm: Data) { send(pcm, opcode: 0x82) }
+    func sendText(_ t: String) { send(Data(t.utf8), opcode: 0x81) }
+    private func send(_ pcm: Data, opcode: UInt8) {
         lock.lock()
-        if pendingBytes > 96_000 { lock.unlock(); return } // drop rather than build latency
+        if pendingBytes > 2_000_000 { lock.unlock(); return } // drop rather than build latency
         pendingBytes += pcm.count
         lock.unlock()
         var frame = Data()
-        frame.append(0x82) // FIN + binary
+        frame.append(opcode)
         if pcm.count < 126 {
             frame.append(UInt8(pcm.count))
         } else if pcm.count <= 0xFFFF {
@@ -81,10 +59,12 @@ final class MonitorServer {
     let port: UInt16 = 8765
     let token: String
     private var listener: NWListener?
-    private var clients: [ObjectIdentifier: StreamClient] = [:]
-    private var audioClients: [ObjectIdentifier: AudioClient] = [:]
+    private var clients: [ObjectIdentifier: WSClient] = [:]
+    private var audioClients: [ObjectIdentifier: WSClient] = [:]
+    var initSegment: Data?
+    var codecString = "avc1.640028"
+    var onVideoClientJoined: (() -> Void)?
     private let lock = NSLock()
-    var latestFrame: Data?
     var onClientCountChanged: ((Int) -> Void)?
 
     init() {
@@ -95,7 +75,7 @@ final class MonitorServer {
     var hasAudioClients: Bool { lock.lock(); defer { lock.unlock() }; return !audioClients.isEmpty }
     func broadcastAudio(_ pcm: Data) {
         lock.lock(); let list = Array(audioClients.values); lock.unlock()
-        for c in list { c.sendPCM(pcm) }
+        for c in list { c.sendBinary(pcm) }
     }
 
     func start() {
@@ -115,12 +95,14 @@ final class MonitorServer {
         }
     }
 
-    func broadcast(_ jpeg: Data) {
-        lock.lock()
-        latestFrame = jpeg
-        let list = Array(clients.values)
-        lock.unlock()
-        for c in list { c.sendFrame(jpeg) }
+    func broadcastInit(_ seg: Data, codec: String) {
+        lock.lock(); initSegment = seg; codecString = codec
+        let list = Array(clients.values); lock.unlock()
+        for c in list { c.sendText(codec); c.sendBinary(seg) }
+    }
+    func broadcast(_ fragment: Data, isKey: Bool) {
+        lock.lock(); let list = Array(clients.values); lock.unlock()
+        for c in list { c.sendBinary(fragment) }
     }
 
     private func notifyCount() {
@@ -146,7 +128,7 @@ final class MonitorServer {
                 self.respond(conn, status: "403 Forbidden", type: "text/plain", body: Data("forbidden".utf8))
                 return
             }
-            if path.hasPrefix("/audio") {
+            if path.hasPrefix("/audio") || path.hasPrefix("/video") {
                 // Minimal WebSocket handshake (server -> client binary PCM only)
                 var key: String?
                 for line in text.components(separatedBy: "\r\n") {
@@ -163,27 +145,20 @@ final class MonitorServer {
                 let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
                 conn.send(content: resp.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
                     guard let self else { return }
+                    let client = WSClient(conn)
                     self.lock.lock()
-                    self.audioClients[ObjectIdentifier(conn)] = AudioClient(conn)
-                    self.lock.unlock()
+                    if path.hasPrefix("/video") {
+                        self.clients[ObjectIdentifier(conn)] = client
+                        let seg = self.initSegment; let codec = self.codecString
+                        self.lock.unlock()
+                        if let seg { client.sendText(codec); client.sendBinary(seg) }
+                        self.notifyCount(); self.onVideoClientJoined?()
+                    } else {
+                        self.audioClients[ObjectIdentifier(conn)] = client
+                        self.lock.unlock()
+                    }
                 })
-            } else if path.hasPrefix("/stream") {
-                let header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\n\r\n"
-                conn.send(content: header.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
-                    guard let self else { return }
-                    let client = StreamClient(conn)
-                    self.lock.lock()
-                    self.clients[ObjectIdentifier(conn)] = client
-                    let latest = self.latestFrame
-                    self.lock.unlock()
-                    self.notifyCount()
-                    if let latest { client.sendFrame(latest) }
-                })
-            } else if path.hasPrefix("/snapshot") {
-                self.lock.lock(); let frame = self.latestFrame; self.lock.unlock()
-                if let frame {
-                    self.respond(conn, status: "200 OK", type: "image/jpeg", body: frame)
-                } else {
+            } else {
                     self.respond(conn, status: "503 Service Unavailable", type: "text/plain", body: Data("no frame yet".utf8))
                 }
             } else {
@@ -219,7 +194,7 @@ final class MonitorServer {
 background:rgba(0,0,0,.55);color:#fff;font:600 20px -apple-system;z-index:2}
 #hud{position:fixed;top:10px;left:10px;color:#0f0;font:13px monospace;
 text-shadow:0 1px 3px #000;z-index:1}</style></head>
-<body><img id="c"><div id="hud"></div>
+<body><video id="c" muted playsinline autoplay></video><div id="hud"></div>
 <div id="start">点一下开始监看（带声音）</div>
 <script>
 const token='\(token)';
@@ -251,9 +226,208 @@ document.getElementById('start').onclick=e=>{
   document.documentElement.requestFullscreen?.();
   if('wakeLock' in navigator)navigator.wakeLock.request('screen').catch(()=>{});
 };
-document.getElementById('c').src='/stream?t='+token;
+// --- video: H.264 fMP4 over websocket -> MSE ---
+(function(){
+  const video=document.getElementById('c');
+  const MS=window.ManagedMediaSource||window.MediaSource;
+  if(!MS){document.getElementById('hud').textContent='此浏览器不支持 MSE，请升级 iOS';return;}
+  const ms=new MS(); video.src=URL.createObjectURL(ms);
+  let sb=null,queue=[],codec=null;
+  function pump(){ if(sb&&!sb.updating&&queue.length){ try{sb.appendBuffer(queue.shift());}catch(e){queue=[];} } }
+  function connect(){
+    const ws=new WebSocket('ws://'+location.host+'/video?t='+token);
+    ws.binaryType='arraybuffer';
+    ws.onmessage=e=>{
+      if(typeof e.data==='string'){ codec=e.data; return; }
+      if(!sb){
+        if(ms.readyState!=='open'){ queue.push(e.data); return; }
+        sb=ms.addSourceBuffer('video/mp4; codecs="'+(codec||'avc1.640028')+'"');
+        sb.mode='sequence'; sb.addEventListener('updateend',pump);
+      }
+      queue.push(e.data); if(queue.length>120)queue.splice(0,queue.length-120); pump();
+      if(video.buffered.length){ const end=video.buffered.end(video.buffered.length-1);
+        if(end-video.currentTime>0.6) video.currentTime=end-0.15; }
+      video.play().catch(()=>{});
+    };
+    ws.onclose=()=>setTimeout(connect,800);
+  }
+  ms.addEventListener('sourceopen',connect);
+})();
 </script></body></html>
 """
+    }
+}
+
+import VideoToolbox
+
+// MARK: - H.264 hardware encoder + fragmented MP4 muxer (low latency)
+
+func box(_ type: String, _ payload: Data) -> Data {
+    var d = Data()
+    var size = UInt32(payload.count + 8).bigEndian
+    withUnsafeBytes(of: &size) { d.append(contentsOf: $0) }
+    d.append(type.data(using: .ascii)!)
+    d.append(payload)
+    return d
+}
+func fullBox(_ type: String, _ version: UInt8, _ flags: UInt32, _ payload: Data) -> Data {
+    var p = Data([version, UInt8((flags >> 16) & 0xff), UInt8((flags >> 8) & 0xff), UInt8(flags & 0xff)])
+    p.append(payload); return box(type, p)
+}
+extension Data {
+    mutating func u8(_ v: UInt8) { append(v) }
+    mutating func u16(_ v: UInt16) { var x = v.bigEndian; withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
+    mutating func u32(_ v: UInt32) { var x = v.bigEndian; withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
+    mutating func u64(_ v: UInt64) { var x = v.bigEndian; withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
+    mutating func s32(_ v: Int32) { u32(UInt32(bitPattern: v)) }
+    mutating func fourCC(_ s: String) { append(s.data(using: .ascii)!) }
+    mutating func zeros(_ n: Int) { append(Data(repeating: 0, count: n)) }
+}
+
+final class H264Encoder {
+    var onInit: ((Data, String) -> Void)?        // fMP4 init segment, codec string
+    var onFragment: ((Data, Bool) -> Void)?      // moof+mdat, isKeyframe
+    private var session: VTCompressionSession?
+    private var width = 0, height = 0
+    private var seq: UInt32 = 1
+    private var decodeTime: UInt64 = 0
+    private var lastPTS: CMTime?
+    private var sentInit = false
+    var forceKeyframe = true
+    private let lock = NSLock()
+
+    func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        lock.lock(); defer { lock.unlock() }
+        let w = CVPixelBufferGetWidth(pixelBuffer), h = CVPixelBufferGetHeight(pixelBuffer)
+        if session == nil || w != width || h != height {
+            teardown(); width = w; height = h; sentInit = false; decodeTime = 0; lastPTS = nil
+            var s: VTCompressionSession?
+            let spec: [CFString: Any] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true]
+            let status = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
+                codecType: kCMVideoCodecType_H264, encoderSpecification: spec as CFDictionary,
+                imageBufferAttributes: nil, compressedDataAllocator: nil,
+                outputCallback: { ref, _, status, _, sample in
+                    guard status == noErr, let sample, let ref else { return }
+                    Unmanaged<H264Encoder>.fromOpaque(ref).takeUnretainedValue().handle(sample)
+                }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &s)
+            guard status == noErr, let s else { NSLog("VT session failed \(status)"); return }
+            session = s
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 14_000_000))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 60))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
+            VTCompressionSessionPrepareToEncodeFrames(s)
+        }
+        guard let session else { return }
+        var props: [CFString: Any] = [:]
+        if forceKeyframe { props[kVTEncodeFrameOptionKey_ForceKeyFrame] = true; forceKeyframe = false }
+        VTCompressionSessionEncodeFrame(session, imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts, duration: CMTime(value: 1, timescale: 60),
+            frameProperties: props as CFDictionary, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+    private func teardown() {
+        if let s = session { VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid); VTCompressionSessionInvalidate(s) }
+        session = nil
+    }
+    func stop() { lock.lock(); teardown(); lock.unlock() }
+
+    private func handle(_ sample: CMSampleBuffer) {
+        guard let fmt = CMSampleBufferGetFormatDescription(sample) else { return }
+        let isKey = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            .flatMap { ($0 as? [[CFString: Any]])?.first?[kCMSampleAttachmentKey_NotSync] as? Bool } ?? false) == false
+        if !sentInit || isKey {
+            if let (initSeg, codec) = makeInit(fmt) { onInit?(initSeg, codec); sentInit = true }
+        }
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+        var length = 0; var ptr: UnsafeMutablePointer<CChar>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+              totalLengthOut: &length, dataPointerOut: &ptr) == noErr, let ptr else { return }
+        let avcc = Data(bytes: ptr, count: length) // already length-prefixed AVCC
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        var durMs: UInt32 = 16
+        if let last = lastPTS {
+            let d = CMTimeSubtract(pts, last).seconds
+            if d > 0.001 && d < 0.5 { durMs = UInt32(d * 1000) }
+        }
+        lastPTS = pts
+        onFragment?(makeFragment(avcc, duration: durMs, isKey: isKey), isKey)
+        decodeTime += UInt64(durMs)
+    }
+
+    private func makeInit(_ fmt: CMFormatDescription) -> (Data, String)? {
+        var spsPtr: UnsafePointer<UInt8>?; var spsLen = 0; var count = 0; var nalLen: Int32 = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0,
+              parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsLen,
+              parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalLen) == noErr,
+              let spsPtr, spsLen >= 4 else { return nil }
+        let sps = Data(bytes: spsPtr, count: spsLen)
+        var pps = Data()
+        if count > 1 {
+            var p: UnsafePointer<UInt8>?; var l = 0
+            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 1,
+                parameterSetPointerOut: &p, parameterSetSizeOut: &l,
+                parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let p { pps = Data(bytes: p, count: l) }
+        }
+        let codec = String(format: "avc1.%02x%02x%02x", sps[1], sps[2], sps[3])
+        // avcC
+        var avcC = Data([1, sps[1], sps[2], sps[3], 0xff, 0xe1])
+        avcC.u16(UInt16(sps.count)); avcC.append(sps); avcC.u8(1); avcC.u16(UInt16(pps.count)); avcC.append(pps)
+        // avc1 sample entry
+        var avc1 = Data(); avc1.zeros(6); avc1.u16(1); avc1.zeros(16)
+        avc1.u16(UInt16(width)); avc1.u16(UInt16(height))
+        avc1.u32(0x00480000); avc1.u32(0x00480000); avc1.u32(0); avc1.u16(1)
+        avc1.zeros(32); avc1.u16(0x18); avc1.s32(-1)
+        avc1.append(box("avcC", avcC))
+        var stsd = Data(); stsd.u32(1); stsd.append(box("avc1", avc1))
+        var stbl = Data()
+        stbl.append(fullBox("stsd", 0, 0, stsd))
+        var e = Data(); e.u32(0); stbl.append(fullBox("stts", 0, 0, e))
+        stbl.append(fullBox("stsc", 0, 0, e)); stbl.append(fullBox("stsz", 0, 0, { var d = Data(); d.u32(0); d.u32(0); return d }()))
+        stbl.append(fullBox("stco", 0, 0, e))
+        var dinf = Data(); var url = Data(); dinf.append(box("dref", { var d = Data([0,0,0,0,0,0,0,1]); d.append(fullBox("url ", 0, 1, Data())); return d }()))
+        _ = url
+        var minf = Data()
+        minf.append(fullBox("vmhd", 0, 1, { var d = Data(); d.u16(0); d.u16(0); d.u16(0); d.u16(0); return d }()))
+        minf.append(box("dinf", dinf)); minf.append(box("stbl", stbl))
+        var hdlr = Data(); hdlr.u32(0); hdlr.fourCC("vide"); hdlr.zeros(12); hdlr.append("VideoHandler\0".data(using: .utf8)!)
+        var mdhd = Data(); mdhd.u32(0); mdhd.u32(0); mdhd.u32(1000); mdhd.u32(0); mdhd.u16(0x55c4); mdhd.u16(0)
+        var mdia = Data(); mdia.append(fullBox("mdhd", 0, 0, mdhd)); mdia.append(fullBox("hdlr", 0, 0, hdlr)); mdia.append(box("minf", minf))
+        var tkhd = Data(); tkhd.u32(0); tkhd.u32(0); tkhd.u32(1); tkhd.u32(0); tkhd.u32(0)
+        tkhd.zeros(8); tkhd.s32(0); tkhd.u16(0); tkhd.u16(0); tkhd.u16(0); tkhd.u16(0)
+        for v in [0x00010000,0,0, 0,0x00010000,0, 0,0,0x40000000] as [Int32] { tkhd.s32(v) }
+        tkhd.u32(UInt32(width) << 16); tkhd.u32(UInt32(height) << 16)
+        var trak = Data(); trak.append(fullBox("tkhd", 0, 3, tkhd)); trak.append(box("mdia", mdia))
+        var mvhd = Data(); mvhd.u32(0); mvhd.u32(0); mvhd.u32(1000); mvhd.u32(0)
+        mvhd.u32(0x00010000); mvhd.u16(0x0100); mvhd.u16(0); mvhd.zeros(8)
+        for v in [0x00010000,0,0, 0,0x00010000,0, 0,0,0x40000000] as [Int32] { mvhd.s32(v) }
+        mvhd.zeros(24); mvhd.u32(2)
+        var trex = Data(); trex.u32(1); trex.u32(1); trex.u32(0); trex.u32(0); trex.u32(0)
+        var moov = Data(); moov.append(fullBox("mvhd", 0, 0, mvhd)); moov.append(box("trak", trak))
+        moov.append(box("mvex", fullBox("trex", 0, 0, trex)))
+        var ftyp = Data(); ftyp.fourCC("isom"); ftyp.u32(0x200)
+        for b in ["isom","iso6","avc1","mp41"] { ftyp.fourCC(b) }
+        return (box("ftyp", ftyp) + box("moov", moov), codec)
+    }
+
+    private func makeFragment(_ avcc: Data, duration: UInt32, isKey: Bool) -> Data {
+        var mfhd = Data(); mfhd.u32(seq); seq += 1
+        var tfhd = Data(); tfhd.u32(1)
+        var tfdt = Data(); tfdt.u64(decodeTime)
+        // trun: data-offset + sample duration/size/flags
+        var trun = Data(); trun.u32(1)
+        let moofSize = 8 + (8 + 4 + 4) + 8 + (8 + 4 + 4) + (8 + 4 + 8) + (8 + 4 + 4 + 4 + 16)
+        trun.s32(Int32(moofSize + 8))
+        trun.u32(duration); trun.u32(UInt32(avcc.count))
+        trun.u32(isKey ? 0x02000000 : 0x01010000); trun.u32(0)
+        var traf = Data()
+        traf.append(fullBox("tfhd", 0, 0x020000, tfhd))
+        traf.append(fullBox("tfdt", 1, 0, tfdt))
+        traf.append(fullBox("trun", 0, 0x000701, trun))
+        var moof = Data(); moof.append(fullBox("mfhd", 0, 0, mfhd)); moof.append(box("traf", traf))
+        return box("moof", moof) + box("mdat", avcc)
     }
 }
 
@@ -407,6 +581,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
     private let frameQueue = DispatchQueue(label: "monitor.frames", qos: .userInitiated)
     private let audioQueue = DispatchQueue(label: "monitor.audio", qos: .userInitiated)
     nonisolated private let frameGate = FrameGate()
+    nonisolated let encoder = H264Encoder()
 
     var urlString: String {
         let host = localIPv4() ?? "\(ProcessInfo.processInfo.hostName).local"
@@ -419,6 +594,9 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             Task { @MainActor in self?.clientCount = n }
         }
         server.start()
+        encoder.onInit = { [weak self] seg, codec in self?.server.broadcastInit(seg, codec: codec) }
+        encoder.onFragment = { [weak self] frag, isKey in self?.server.broadcast(frag, isKey: isKey) }
+        server.onVideoClientJoined = { [weak self] in self?.encoder.forceKeyframe = true }
     }
 
     func selectRegion() {
@@ -612,21 +790,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
               CMSampleBufferIsValid(sampleBuffer),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         guard server.clientCount > 0 else { return }
-        // Drop frames instead of queueing them: latency matters more than every frame.
-        guard frameGate.tryEnter() else { return }
-        let gate = frameGate
-        let server = self.server
-        let context = ciContext
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { gate.leave() }
-            let image = CIImage(cvPixelBuffer: pixelBuffer)
-            guard let cg = context.createCGImage(image, from: image.extent) else { return }
-            let data = NSMutableData()
-            guard let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return }
-            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-            guard CGImageDestinationFinalize(dest) else { return }
-            server.broadcast(data as Data)
-        }
+        encoder.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 
     /// Convert a ScreenCaptureKit audio buffer to interleaved stereo Int16 PCM.

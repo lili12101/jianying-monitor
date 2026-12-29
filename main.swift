@@ -568,10 +568,10 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             config.sourceRect = CGRect(x: localX, y: localY, width: rect.width, height: rect.height)
             config.width = max(2, Int(pixelW.rounded()))
             config.height = max(2, Int(pixelH.rounded()))
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = false
-            config.queueDepth = 3
+            config.queueDepth = 2
             config.capturesAudio = true
             config.sampleRate = 48_000
             config.channelCount = 2

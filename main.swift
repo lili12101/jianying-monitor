@@ -240,7 +240,7 @@ function startAudio(){
     const src=audioCtx.createBufferSource();src.buffer=buffer;
     src.connect(audioCtx.destination);
     const now=audioCtx.currentTime;
-    if(nextTime<now+0.03||nextTime>now+0.6)nextTime=now+0.12;
+    if(nextTime<now+0.03||nextTime>now+0.6)nextTime=now+0.15;
     src.start(nextTime); nextTime+=buffer.duration;
   };
   ws.onclose=()=>setTimeout(()=>{if(audioCtx)startAudio();},800);
@@ -559,7 +559,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             let scale = max(screen.backingScaleFactor, 3)
             var pixelW = rect.width * scale
             var pixelH = rect.height * scale
-            let maxSide: CGFloat = ((localIPv4() ?? "").hasPrefix("172.20.10.") || localIPv4() == "192.168.2.1") ? 1440 : 1080
+            let maxSide: CGFloat = ((localIPv4() ?? "").hasPrefix("172.20.10.") || localIPv4() == "192.168.2.1") ? 1920 : 1080
             if max(pixelW, pixelH) > maxSide {
                 let k = maxSide / max(pixelW, pixelH)
                 pixelW *= k; pixelH *= k
@@ -584,6 +584,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             try await s.startCapture()
             stream = s
             isRunning = true
+            NSAppleScript(source: "set volume output muted true")?.executeAndReturnError(nil)
             status = "监看中：用 iPhone 扫码或打开下面的地址"
         } catch {
             isRunning = false
@@ -597,6 +598,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             stream = nil
         }
         isRunning = false
+        NSAppleScript(source: "set volume output muted false")?.executeAndReturnError(nil)
         if !silent { status = "已停止。点「开始监看」可按原区域继续" }
     }
 
@@ -621,7 +623,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             guard let cg = context.createCGImage(image, from: image.extent) else { return }
             let data = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return }
-            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
+            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return }
             server.broadcast(data as Data)
         }

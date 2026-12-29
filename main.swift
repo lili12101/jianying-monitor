@@ -8,6 +8,7 @@ import CoreVideo
 import Darwin
 import CommonCrypto
 import ImageIO
+import ApplicationServices
 
 // MARK: - HTTP / H.264 server
 
@@ -464,15 +465,21 @@ final class KeyWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
+
 final class SelectionView: NSView {
     var startGlobal: NSPoint?
     var currentGlobal: NSPoint?
     var rectGlobal: NSRect?
-    var dragMode = 0 // 0 new, 1 move, 2 resize
+    var initialRect: NSRect?
+    var snapRects: [NSRect] = []
+    var dragMode = 0 // 0 new, 1 move, 2 resize-corner, 3 resize-edge
+    var dragCorner = 0 // 0 BL 1 BR 2 TL 3 TR ; edge: 0 L 1 R 2 B 3 T
     var dragOffset = NSPoint.zero
     var onFinish: ((NSRect) -> Void)?
     var onCancel: (() -> Void)?
     var aspectRatio: CGFloat?
+    private var mouseLocal: NSPoint?
+
     func constrainedRect(from s: NSPoint, to c: NSPoint) -> NSRect {
         var w = abs(c.x - s.x), h = abs(c.y - s.y)
         if let r = aspectRatio { h = max(h, w / r); w = h * r }
@@ -480,37 +487,84 @@ final class SelectionView: NSView {
         let y = c.y >= s.y ? s.y : s.y - h
         return NSRect(x: x, y: y, width: w, height: h)
     }
+    private func snapped(_ r: NSRect) -> NSRect {
+        var r = r
+        for t in snapRects {
+            for (mine, theirs) in [(r.minX,t.minX),(r.minX,t.maxX),(r.maxX,t.minX),(r.maxX,t.maxX)] where abs(mine-theirs) < 8 {
+                r.origin.x += theirs - mine
+            }
+            for (mine, theirs) in [(r.minY,t.minY),(r.minY,t.maxY),(r.maxY,t.minY),(r.maxY,t.maxY)] where abs(mine-theirs) < 8 {
+                r.origin.y += theirs - mine
+            }
+        }
+        return r
+    }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let r = initialRect { rectGlobal = r }
+        if let win = window {
+            win.acceptsMouseMovedEvents = true
+            let area = NSTrackingArea(rect: bounds, options: [.mouseMoved,.activeAlways,.inVisibleRect], owner: self)
+            addTrackingArea(area)
+        }
+    }
+    override func mouseMoved(with event: NSEvent) {
+        mouseLocal = convert(event.locationInWindow, from: nil); needsDisplay = true
+    }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.35).setFill(); bounds.fill()
         guard let win = window else { return }
         let global: NSRect?
         if let r = rectGlobal { global = r }
         else if let s = startGlobal, let c = currentGlobal { global = constrainedRect(from: s, to: c) }
         else { global = nil }
-        guard let g = global else { drawHint(); return }
+        // dim everything, punch hole
+        NSColor.black.withAlphaComponent(0.45).setFill(); bounds.fill()
+        guard let g = global else {
+            if let m = mouseLocal { drawCrosshair(m) }
+            drawHint(); return
+        }
         let rect = NSRect(origin: win.convertPoint(fromScreen: g.origin), size: g.size)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.compositingOperation = .clear; rect.fill()
         NSGraphicsContext.restoreGraphicsState()
+        // rule-of-thirds guides
+        NSColor.white.withAlphaComponent(0.25).setStroke()
+        for i in 1...2 {
+            let x = rect.minX + rect.width * CGFloat(i)/3, y = rect.minY + rect.height * CGFloat(i)/3
+            let v = NSBezierPath(); v.move(to: NSPoint(x:x,y:rect.minY)); v.line(to: NSPoint(x:x,y:rect.maxY)); v.lineWidth=1; v.stroke()
+            let h = NSBezierPath(); h.move(to: NSPoint(x:rect.minX,y:y)); h.line(to: NSPoint(x:rect.maxX,y:y)); h.lineWidth=1; h.stroke()
+        }
         NSColor.systemGreen.setStroke()
         let path = NSBezierPath(rect: rect); path.lineWidth = 3; path.stroke()
-        for pt in [NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY),
-                   NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.maxY)] {
-            NSColor.systemGreen.setFill()
-            NSRect(x: pt.x - 7, y: pt.y - 7, width: 14, height: 14).fill()
+        // 8 handles
+        let pts = [NSPoint(x:rect.minX,y:rect.minY),NSPoint(x:rect.midX,y:rect.minY),NSPoint(x:rect.maxX,y:rect.minY),
+                   NSPoint(x:rect.minX,y:rect.midY),NSPoint(x:rect.maxX,y:rect.midY),
+                   NSPoint(x:rect.minX,y:rect.maxY),NSPoint(x:rect.midX,y:rect.maxY),NSPoint(x:rect.maxX,y:rect.maxY)]
+        for pt in pts {
+            NSColor.white.setFill(); NSColor.systemGreen.setStroke()
+            let c = NSBezierPath(ovalIn: NSRect(x:pt.x-8,y:pt.y-8,width:16,height:16)); c.fill(); c.lineWidth=2; c.stroke()
         }
         let label = rectGlobal == nil ? "\(Int(rect.width)) × \(Int(rect.height))"
-            : "\(Int(rect.width)) × \(Int(rect.height)) · 拖动移动 · 拖角缩放 · 回车确认 · R重框 · Esc取消"
+            : "\(Int(rect.width)) × \(Int(rect.height)) · 拖动移动 · 拖边/角缩放 · 方向键微调(Shift×10) · 回车/双击确认 · R重框 · Esc取消"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
             .foregroundColor: NSColor.white,
-            .backgroundColor: NSColor.black.withAlphaComponent(0.7)]
-        label.draw(at: NSPoint(x: rect.minX + 6, y: rect.maxY + 8), withAttributes: attrs)
+            .backgroundColor: NSColor.black.withAlphaComponent(0.75)]
+        let size = label.size(withAttributes: attrs)
+        var ly = rect.maxY + 10
+        if ly + size.height > bounds.height - 8 { ly = rect.minY - size.height - 10 }
+        let lx = min(max(8, rect.minX), max(8, bounds.width - size.width - 8))
+        label.draw(at: NSPoint(x: lx, y: ly), withAttributes: attrs)
+    }
+    private func drawCrosshair(_ m: NSPoint) {
+        NSColor.white.withAlphaComponent(0.5).setStroke()
+        let v = NSBezierPath(); v.move(to: NSPoint(x:m.x,y:0)); v.line(to: NSPoint(x:m.x,y:bounds.height)); v.lineWidth=1; v.stroke()
+        let h = NSBezierPath(); h.move(to: NSPoint(x:0,y:m.y)); h.line(to: NSPoint(x:bounds.width,y:m.y)); h.lineWidth=1; h.stroke()
     }
     private func drawHint() {
-        let text = "拖动框选剪映的预览画面 · Esc 取消"
+        let text = "拖动框选剪映预览画面 · Esc 取消"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 20, weight: .semibold),
             .foregroundColor: NSColor.white,
@@ -521,27 +575,47 @@ final class SelectionView: NSView {
     }
     override func mouseDown(with event: NSEvent) {
         let m = NSEvent.mouseLocation
-        if event.clickCount == 2, let r = rectGlobal { onFinish?(r); return }
+        if event.clickCount == 2, let r = rectGlobal, r.contains(m) { onFinish?(r); return }
         if let r = rectGlobal {
-            let corners = [NSPoint(x: r.minX, y: r.minY), NSPoint(x: r.maxX, y: r.minY),
-                           NSPoint(x: r.minX, y: r.maxY), NSPoint(x: r.maxX, y: r.maxY)]
-            if corners.contains(where: { hypot($0.x - m.x, $0.y - m.y) < 48 }) {
-                dragMode = 2; startGlobal = NSPoint(x: r.minX, y: r.maxY); return
+            let corners = [NSPoint(x:r.minX,y:r.minY),NSPoint(x:r.maxX,y:r.minY),
+                           NSPoint(x:r.minX,y:r.maxY),NSPoint(x:r.maxX,y:r.maxY)]
+            if let i = corners.firstIndex(where: { hypot($0.x-m.x,$0.y-m.y) < 40 }) {
+                dragMode = 2; dragCorner = i; return
             }
-            if r.insetBy(dx: -36, dy: -36).contains(m) {
-                dragMode = 1; dragOffset = NSPoint(x: m.x - r.minX, y: m.y - r.minY); return
+            // edges (within 18pt of a side, between corners)
+            if abs(m.x-r.minX)<18 && m.y>r.minY && m.y<r.maxY { dragMode=3; dragCorner=0; return }
+            if abs(m.x-r.maxX)<18 && m.y>r.minY && m.y<r.maxY { dragMode=3; dragCorner=1; return }
+            if abs(m.y-r.minY)<18 && m.x>r.minX && m.x<r.maxX { dragMode=3; dragCorner=2; return }
+            if abs(m.y-r.maxY)<18 && m.x>r.minX && m.x<r.maxX { dragMode=3; dragCorner=3; return }
+            if r.contains(m) {
+                dragMode = 1; dragOffset = NSPoint(x: m.x-r.minX, y: m.y-r.minY); return
             }
+            // click outside: start a fresh selection (no need to press R first)
+            rectGlobal = nil
         }
-        if rectGlobal != nil { return }
-        dragMode = 0
-        startGlobal = m; currentGlobal = m; needsDisplay = true
+        dragMode = 0; startGlobal = m; currentGlobal = m; needsDisplay = true
     }
     override func mouseDragged(with event: NSEvent) {
         let m = NSEvent.mouseLocation
+        mouseLocal = convert(event.locationInWindow, from: nil)
         if dragMode == 1, var r = rectGlobal {
-            r.origin = NSPoint(x: m.x - dragOffset.x, y: m.y - dragOffset.y); rectGlobal = r
-        } else if dragMode == 2, let s = startGlobal {
-            rectGlobal = constrainedRect(from: s, to: m)
+            r.origin = NSPoint(x: m.x-dragOffset.x, y: m.y-dragOffset.y); rectGlobal = snapped(r)
+        } else if dragMode == 2, let r = rectGlobal {
+            // anchor = opposite corner
+            let anchors = [NSPoint(x:r.maxX,y:r.maxY),NSPoint(x:r.minX,y:r.maxY),
+                           NSPoint(x:r.maxX,y:r.minY),NSPoint(x:r.minX,y:r.minY)]
+            rectGlobal = constrainedRect(from: anchors[dragCorner], to: m)
+        } else if dragMode == 3, var r = rectGlobal {
+            switch dragCorner {
+            case 0: let w = r.maxX-m.x; if w>40 { r.origin.x=m.x; r.size.width=w }
+            case 1: if m.x-r.minX>40 { r.size.width=m.x-r.minX }
+            case 2: let h = r.maxY-m.y; if h>40 { r.origin.y=m.y; r.size.height=h }
+            default: if m.y-r.minY>40 { r.size.height=m.y-r.minY }
+            }
+            if let ratio = aspectRatio { // keep ratio, grow from center
+                let h = r.width/ratio; r.origin.y += (r.height-h)/2; r.size.height = h
+            }
+            rectGlobal = r
         } else { currentGlobal = m }
         needsDisplay = true
     }
@@ -549,15 +623,122 @@ final class SelectionView: NSView {
         if dragMode == 0, let s = startGlobal {
             let rect = constrainedRect(from: s, to: NSEvent.mouseLocation)
             startGlobal = nil; currentGlobal = nil
-            if rect.width >= 40 && rect.height >= 40 { rectGlobal = rect }
+            if rect.width >= 40 && rect.height >= 40 { rectGlobal = snapped(rect) }
         }
         dragMode = 0; needsDisplay = true
     }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { onCancel?() }
-        else if event.keyCode == 15 { rectGlobal = nil; needsDisplay = true }
-        else if event.keyCode == 36 || event.keyCode == 76, let r = rectGlobal { onFinish?(r) }
-        else { super.keyDown(with: event) }
+        let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+        switch event.keyCode {
+        case 53: onCancel?()
+        case 15: rectGlobal = nil; needsDisplay = true // R
+        case 36, 76: if let r = rectGlobal { onFinish?(r) }
+        case 123: rectGlobal?.origin.x -= step; needsDisplay = true
+        case 124: rectGlobal?.origin.x += step; needsDisplay = true
+        case 125: rectGlobal?.origin.y -= step; needsDisplay = true
+        case 126: rectGlobal?.origin.y += step; needsDisplay = true
+        default: super.keyDown(with: event)
+        }
+    }
+}
+
+// MARK: - Auto-detect Jianying preview rect (Accessibility + window list)
+
+enum PreviewDetector {
+    /// Returns candidate rects in Cocoa global coords (bottom-left origin), best first.
+    static func candidates(aspect: CGFloat?) -> [NSRect] {
+        var scored: [(NSRect, Double)] = []
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            ($0.bundleIdentifier ?? "").hasPrefix("com.lemon.lvpro")
+                || ($0.localizedName ?? "").contains("剪映")
+                || ($0.localizedName ?? "").contains("VideoFusion")
+                || ($0.localizedName ?? "").contains("CapCut")
+        }
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        func toCocoa(_ r: CGRect) -> NSRect { // AX/CG coords are top-left origin
+            NSRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
+        }
+        func score(_ r: NSRect, bonus: Double) -> Double {
+            guard r.width >= 120, r.height >= 120 else { return -1 }
+            var sc = bonus + Double(r.width * r.height) / 1_000_000.0
+            if let a = aspect {
+                let diff = abs(Double(r.width / r.height) - Double(a))
+                if diff < 0.08 { sc += 60 } else if diff < 0.25 { sc += 25 } else { sc -= diff * 20 }
+            }
+            // preview is usually in upper half of screen
+            if r.midY > primaryH * 0.45 { sc += 8 }
+            return sc
+        }
+        // 1) Accessibility tree walk
+        for app in apps {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            var visited = 0
+            func walk(_ el: AXUIElement, depth: Int) {
+                guard depth <= 14, visited < 4000 else { return }
+                visited += 1
+                var posRef: CFTypeRef?, sizeRef: CFTypeRef?
+                var roleRef: CFTypeRef?, descRef: CFTypeRef?, titleRef: CFTypeRef?
+                AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef)
+                AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef)
+                AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRef)
+                AXUIElementCopyAttributeValue(el, kAXDescriptionAttribute as CFString, &descRef)
+                AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleRef)
+                if let posRef, let sizeRef,
+                   CFGetTypeID(posRef) == AXValueGetTypeID(), CFGetTypeID(sizeRef) == AXValueGetTypeID() {
+                    var pt = CGPoint.zero, sz = CGSize.zero
+                    AXValueGetValue(posRef as! AXValue, .cgPoint, &pt)
+                    AXValueGetValue(sizeRef as! AXValue, .cgSize, &sz)
+                    let role = (roleRef as? String) ?? ""
+                    let text = ((descRef as? String) ?? "") + ((titleRef as? String) ?? "")
+                    var bonus = 0.0
+                    let low = text.lowercased()
+                    for kw in ["preview","player","预览","播放器","画布","canvas","video"] where low.contains(kw) { bonus += 80 }
+                    if role == "AXImage" || role == "AXVideo" || role == "AXWebArea" { bonus += 15 }
+                    if role == "AXWindow" || role == "AXSplitGroup" || role == "AXGroup" { bonus += 2 }
+                    let rect = toCocoa(CGRect(origin: pt, size: sz))
+                    let sc = score(rect, bonus: bonus)
+                    // only keep plausible preview-sized, aspect-ish elements
+                    if sc > 20 { scored.append((rect, sc)) }
+                }
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for c in children { walk(c, depth: depth + 1) }
+                }
+            }
+            walk(root, depth: 0)
+        }
+        // 2) Window-list fallback: largest Jianying window, fit aspect into its upper-right area
+        if scored.isEmpty, let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            let pids = Set(apps.map { Int($0.processIdentifier) })
+            var best: CGRect?
+            for w in info {
+                guard let pid = w[kCGWindowOwnerPID as String] as? Int, pids.contains(pid),
+                      let b = w[kCGWindowBounds as String] as? [String: Any],
+                      let rect = CGRect(dictionaryRepresentation: b as CFDictionary) else { continue }
+                if best == nil || rect.width * rect.height > best!.width * best!.height { best = rect }
+            }
+            if let win = best, win.width > 600, win.height > 400 {
+                // heuristic: preview sits upper area, right of left panels, above timeline
+                let area = CGRect(x: win.minX + win.width * 0.38, y: win.minY + win.height * 0.06,
+                                  width: win.width * 0.58, height: win.height * 0.62)
+                var rect = area
+                if let a = aspect {
+                    if area.width / area.height > a { rect.size.width = area.height * a; rect.origin.x = area.midX - rect.width/2 }
+                    else { rect.size.height = area.width / a; rect.origin.y = area.midY - rect.height/2 }
+                }
+                scored.append((toCocoa(rect), 10))
+            }
+        }
+        // dedupe near-identical, sort by score
+        var out: [NSRect] = []
+        for (r, _) in scored.sorted(by: { $0.1 > $1.1 }) {
+            if !out.contains(where: { abs($0.minX-r.minX)<6 && abs($0.minY-r.minY)<6 && abs($0.width-r.width)<6 && abs($0.height-r.height)<6 }) {
+                out.append(r)
+            }
+            if out.count >= 6 { break }
+        }
+        return out
     }
 }
 
@@ -599,12 +780,27 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
         server.onVideoClientJoined = { [weak self] in self?.encoder.forceKeyframe = true }
     }
 
-    func selectRegion() {
+    func autoSelectRegion() {
+        let ratio: CGFloat? = aspect == "9:16" ? 9.0/16.0 : aspect == "16:9" ? 16.0/9.0 : aspect == "1:1" ? 1.0 : nil
+        let found = PreviewDetector.candidates(aspect: ratio)
+        if let best = found.first {
+            status = "已自动找到预览框，检查位置后回车确认，不对就拖动调整或按 R 重框"
+            selectRegion(prefill: best, snaps: found)
+        } else {
+            status = "没自动找到预览框（可能需要辅助功能权限），请手动框选"
+            selectRegion()
+        }
+    }
+    func selectRegion(prefill: NSRect? = nil, snaps: [NSRect] = []) {
         closeOverlays()
-        status = "在剪映预览画面上拖动框选…"
+        if prefill == nil { status = "在剪映预览画面上拖动框选…" }
+        let saved = UserDefaults.standard.array(forKey: "lastRect") as? [Double]
+        let lastRect = saved.flatMap { $0.count == 4 ? NSRect(x:$0[0],y:$0[1],width:$0[2],height:$0[3]) : nil }
         NSApp.activate(ignoringOtherApps: true)
         for screen in NSScreen.screens {
             let view = SelectionView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            view.initialRect = prefill ?? lastRect
+            view.snapRects = snaps
             view.aspectRatio = aspect == "9:16" ? 9.0/16.0 : aspect == "16:9" ? 16.0/9.0 : aspect == "1:1" ? 1.0 : nil
             view.onFinish = { [weak self] rect in
                 Task { @MainActor in self?.finishSelection(rect) }
@@ -649,6 +845,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
         }
         selectionRect = rect
         selectionScreen = screen
+        UserDefaults.standard.set([Double(rect.minX),Double(rect.minY),Double(rect.width),Double(rect.height)], forKey: "lastRect")
         selectedInfo = "已框选 \(Int(rect.width)) × \(Int(rect.height))（\(screen.localizedName)）"
         Task { await startCapture() }
     }
@@ -762,6 +959,8 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             try await s.startCapture()
             stream = s
             isRunning = true
+            let vol = NSAppleScript(source: "output volume of (get volume settings)")?.executeAndReturnError(nil).int32Value ?? 50
+            UserDefaults.standard.set(Int(vol), forKey: "savedVolume")
             NSAppleScript(source: "set volume output muted true")?.executeAndReturnError(nil)
             status = "监看中：用 iPhone 扫码或打开下面的地址"
         } catch {
@@ -776,7 +975,8 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             stream = nil
         }
         isRunning = false
-        NSAppleScript(source: "set volume output muted false")?.executeAndReturnError(nil)
+        let vol = UserDefaults.standard.integer(forKey: "savedVolume")
+        NSAppleScript(source: "set volume output volume \(vol) without output muted")?.executeAndReturnError(nil)
         if !silent { status = "已停止。点「开始监看」可按原区域继续" }
     }
 
@@ -913,12 +1113,13 @@ struct ContentView: View {
                         NSWorkspace.shared.open(url)
                     }
                 }.controlSize(.extraLarge).font(.system(size:24,weight:.bold))
+                Button("自动找预览框") { controller.autoSelectRegion() }.controlSize(.extraLarge).font(.system(size:26,weight:.bold))
                 Button("框选预览区域") { controller.selectRegion() }.controlSize(.extraLarge).font(.system(size:26,weight:.bold))
                 Button(controller.isRunning ? "停止监看" : "开始监看") { controller.toggle() }
                     .keyboardShortcut(.defaultAction).controlSize(.extraLarge).font(.system(size:26,weight:.bold))
             }
 
-            Text("提示：剪映窗口移动或缩放后，重新框选一次。画面+剪映声音一起传，手机点一下开始。")
+            Text("提示：先点「自动找预览框」，不对再手动框选。剪映窗口移动或缩放后重新找一次。")
                 .font(.body).foregroundStyle(.tertiary)
         }
         .padding(24)

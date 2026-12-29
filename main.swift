@@ -160,9 +160,6 @@ final class MonitorServer {
                     }
                 })
             } else {
-                    self.respond(conn, status: "503 Service Unavailable", type: "text/plain", body: Data("no frame yet".utf8))
-                }
-            } else {
                 self.respond(conn, status: "200 OK", type: "text/html; charset=utf-8", body: Data(self.pageHTML().utf8))
             }
         }
@@ -277,9 +274,9 @@ func fullBox(_ type: String, _ version: UInt8, _ flags: UInt32, _ payload: Data)
 }
 extension Data {
     mutating func u8(_ v: UInt8) { append(v) }
-    mutating func u16(_ v: UInt16) { var x = v.bigEndian; withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
-    mutating func u32(_ v: UInt32) { var x = v.bigEndian; withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
-    mutating func u64(_ v: UInt64) { var x = v.bigEndian; withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
+    mutating func u16(_ v: UInt16) { var x = v.bigEndian; Swift.withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
+    mutating func u32(_ v: UInt32) { var x = v.bigEndian; Swift.withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
+    mutating func u64(_ v: UInt64) { var x = v.bigEndian; Swift.withUnsafeBytes(of: &x) { append(contentsOf: $0) } }
     mutating func s32(_ v: Int32) { u32(UInt32(bitPattern: v)) }
     mutating func fourCC(_ s: String) { append(s.data(using: .ascii)!) }
     mutating func zeros(_ n: Int) { append(Data(repeating: 0, count: n)) }
@@ -857,7 +854,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
     func checkUpdate() {
         status = "正在检查更新…"
         Task {
-            let base = "https://raw.githubusercontent.com/lili12101/jianying-monitor/main/"
+            let base = "https://cdn.jsdelivr.net/gh/lili12101/jianying-monitor@main/"
             let dir = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/JianyingMonitor/update")
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

@@ -559,7 +559,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             let scale = max(screen.backingScaleFactor, 3)
             var pixelW = rect.width * scale
             var pixelH = rect.height * scale
-            let maxSide: CGFloat = ((localIPv4() ?? "").hasPrefix("172.20.10.") || localIPv4() == "192.168.2.1") ? 1920 : 1080
+            let maxSide: CGFloat = ((localIPv4() ?? "").hasPrefix("172.20.10.") || localIPv4() == "192.168.2.1") ? 1440 : 1080
             if max(pixelW, pixelH) > maxSide {
                 let k = maxSide / max(pixelW, pixelH)
                 pixelW *= k; pixelH *= k
@@ -571,7 +571,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = false
-            config.queueDepth = 5
+            config.queueDepth = 3
             config.capturesAudio = true
             config.sampleRate = 48_000
             config.channelCount = 2
@@ -621,7 +621,7 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             guard let cg = context.createCGImage(image, from: image.extent) else { return }
             let data = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return }
-            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return }
             server.broadcast(data as Data)
         }

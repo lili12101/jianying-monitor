@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>剪映监看2.7</string>
+	<key>CFBundleDisplayName</key>
+	<string>剪映监看2.7</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.laotouyu.jianying-monitor27</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.8</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>JianyingMonitor</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>把剪映预览画面发送到同一 Wi-Fi 下的 iPhone。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>只截取你框选的剪映预览区域，用于实时监看。</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+</dict>
+</plist>

@@ -669,9 +669,10 @@ enum PreviewDetector {
         // 1) Accessibility tree walk
         for app in apps {
             let root = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(root, 0.3)
             var visited = 0
             func walk(_ el: AXUIElement, depth: Int) {
-                guard depth <= 14, visited < 4000 else { return }
+                guard depth <= 12, visited < 1500 else { return }
                 visited += 1
                 var posRef: CFTypeRef?, sizeRef: CFTypeRef?
                 var roleRef: CFTypeRef?, descRef: CFTypeRef?, titleRef: CFTypeRef?
@@ -777,15 +778,23 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
         server.onVideoClientJoined = { [weak self] in self?.encoder.forceKeyframe = true }
     }
 
+    // 「框选预览区域」一个按钮：先在后台自动找预览框（不卡鼠标），
+    // 找到就预填框选层确认/微调，没找到直接手动框选。
     func autoSelectRegion() {
         let ratio: CGFloat? = aspect == "9:16" ? 9.0/16.0 : aspect == "16:9" ? 16.0/9.0 : aspect == "1:1" ? 1.0 : nil
-        let found = PreviewDetector.candidates(aspect: ratio)
-        if let best = found.first {
-            status = "已自动找到预览框，检查位置后回车确认，不对就拖动调整或按 R 重框"
-            selectRegion(prefill: best, snaps: found)
-        } else {
-            status = "没自动找到预览框（可能需要辅助功能权限），请手动框选"
-            selectRegion()
+        status = "正在找剪映预览框…"
+        Task.detached(priority: .userInitiated) {
+            let found = PreviewDetector.candidates(aspect: ratio)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let best = found.first {
+                    self.status = "已自动找到预览框，检查位置后回车确认，不对就拖动调整或按 R 重框"
+                    self.selectRegion(prefill: best, snaps: found)
+                } else {
+                    self.status = "没自动找到预览框（可能需要辅助功能权限），请手动框选"
+                    self.selectRegion()
+                }
+            }
         }
     }
     func selectRegion(prefill: NSRect? = nil, snaps: [NSRect] = []) {
@@ -1128,13 +1137,12 @@ struct ContentView: View {
                         NSWorkspace.shared.open(url)
                     }
                 }.controlSize(.extraLarge).font(.system(size:24,weight:.bold))
-                Button("自动找预览框") { controller.autoSelectRegion() }.controlSize(.extraLarge).font(.system(size:26,weight:.bold))
-                Button("框选预览区域") { controller.selectRegion() }.controlSize(.extraLarge).font(.system(size:26,weight:.bold))
+                Button("框选预览区域") { controller.autoSelectRegion() }.controlSize(.extraLarge).font(.system(size:26,weight:.bold))
                 Button(controller.isRunning ? "停止监看" : "开始监看") { controller.toggle() }
                     .keyboardShortcut(.defaultAction).controlSize(.extraLarge).font(.system(size:26,weight:.bold))
             }
 
-            Text("提示：先点「自动找预览框」，不对再手动框选。剪映窗口移动或缩放后重新找一次。")
+            Text("提示：点「框选预览区域」会自动找预览框，不对再拖动调整或按 R 重框。剪映窗口移动或缩放后重新框一次。")
                 .font(.body).foregroundStyle(.tertiary)
         }
         .padding(24)

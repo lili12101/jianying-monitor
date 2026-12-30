@@ -7,9 +7,10 @@ cd "$(dirname "$0")"
 
 APP="剪映监看2.7.app"
 CERT="JianyingMonitor Local Dev"
-BUNDLE_ID="com.laotouyu.jianying-monitor"
-INSTALL_DIR="$HOME/Applications"
-rm -rf "$HOME/Applications/剪映监看.app" "$HOME/Applications/剪映监看2.6.app"
+BUNDLE_ID="com.laotouyu.jianying-monitor27"
+INSTALL_DIR="/Applications"
+pkill -x JianyingMonitor 2>/dev/null || true
+rm -rf "$HOME/Applications/剪映监看.app" "$HOME/Applications/剪映监看2.6.app" "$HOME/Applications/剪映监看2.7.app"
 mkdir -p "$INSTALL_DIR"
 
 echo "正在生成 $APP …"

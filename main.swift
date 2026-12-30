@@ -861,7 +861,23 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             for name in ["main.swift", "Info.plist", "一键安装并打开.command"] {
                 guard let url = URL(string: base + name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!),
                       let (data, _) = try? await URLSession.shared.data(from: url), data.count > 100 else {
-                    await MainActor.run { self.status = "检查更新失败：连不上更新服务器" }; return
+                    // 下载失败不挡本地新版：本地更新文件夹里已有安装脚本就直接装本地的
+                    let localScript = dir.appendingPathComponent("一键安装并打开.command")
+                    let localMain = dir.appendingPathComponent("main.swift")
+                    if FileManager.default.fileExists(atPath: localScript.path),
+                       FileManager.default.fileExists(atPath: localMain.path) {
+                        await MainActor.run {
+                            self.status = "连不上更新服务器，改装本地新版，装好会自动重开…"
+                            let proc = Process()
+                            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                            proc.arguments = ["-c", "nohup /bin/zsh '\(localScript.path)' >/dev/null 2>&1 &"]
+                            try? proc.run()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.terminate(nil) }
+                        }
+                    } else {
+                        await MainActor.run { self.status = "检查更新失败：连不上更新服务器" }
+                    }
+                    return
                 }
                 try? data.write(to: dir.appendingPathComponent(name))
             }
@@ -972,8 +988,10 @@ final class MonitorController: NSObject, ObservableObject, SCStreamOutput, SCStr
             stream = nil
         }
         isRunning = false
-        let vol = UserDefaults.standard.integer(forKey: "savedVolume")
-        NSAppleScript(source: "set volume output volume \(vol) without output muted")?.executeAndReturnError(nil)
+        if UserDefaults.standard.object(forKey: "savedVolume") != nil {
+            let vol = UserDefaults.standard.integer(forKey: "savedVolume")
+            NSAppleScript(source: "set volume output volume \(vol) without output muted")?.executeAndReturnError(nil)
+        }
         if !silent { status = "已停止。点「开始监看」可按原区域继续" }
     }
 

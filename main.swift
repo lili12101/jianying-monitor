@@ -574,16 +574,19 @@ final class SelectionView: NSView {
         let m = NSEvent.mouseLocation
         if event.clickCount == 2, let r = rectGlobal, r.contains(m) { onFinish?(r); return }
         if let r = rectGlobal {
+            // 框内（离边 16pt 以上）优先移动；只有贴着边/角才缩放
+            if r.insetBy(dx: 16, dy: 16).contains(m) {
+                dragMode = 1; dragOffset = NSPoint(x: m.x-r.minX, y: m.y-r.minY); return
+            }
             let corners = [NSPoint(x:r.minX,y:r.minY),NSPoint(x:r.maxX,y:r.minY),
                            NSPoint(x:r.minX,y:r.maxY),NSPoint(x:r.maxX,y:r.maxY)]
-            if let i = corners.firstIndex(where: { hypot($0.x-m.x,$0.y-m.y) < 40 }) {
+            if let i = corners.firstIndex(where: { hypot($0.x-m.x,$0.y-m.y) < 20 }) {
                 dragMode = 2; dragCorner = i; return
             }
-            // edges (within 18pt of a side, between corners)
-            if abs(m.x-r.minX)<18 && m.y>r.minY && m.y<r.maxY { dragMode=3; dragCorner=0; return }
-            if abs(m.x-r.maxX)<18 && m.y>r.minY && m.y<r.maxY { dragMode=3; dragCorner=1; return }
-            if abs(m.y-r.minY)<18 && m.x>r.minX && m.x<r.maxX { dragMode=3; dragCorner=2; return }
-            if abs(m.y-r.maxY)<18 && m.x>r.minX && m.x<r.maxX { dragMode=3; dragCorner=3; return }
+            if abs(m.x-r.minX)<12 && m.y>r.minY && m.y<r.maxY { dragMode=3; dragCorner=0; return }
+            if abs(m.x-r.maxX)<12 && m.y>r.minY && m.y<r.maxY { dragMode=3; dragCorner=1; return }
+            if abs(m.y-r.minY)<12 && m.x>r.minX && m.x<r.maxX { dragMode=3; dragCorner=2; return }
+            if abs(m.y-r.maxY)<12 && m.x>r.minX && m.x<r.maxX { dragMode=3; dragCorner=3; return }
             if r.contains(m) {
                 dragMode = 1; dragOffset = NSPoint(x: m.x-r.minX, y: m.y-r.minY); return
             }
@@ -596,7 +599,7 @@ final class SelectionView: NSView {
         let m = NSEvent.mouseLocation
         mouseLocal = convert(event.locationInWindow, from: nil)
         if dragMode == 1, var r = rectGlobal {
-            r.origin = NSPoint(x: m.x-dragOffset.x, y: m.y-dragOffset.y); rectGlobal = snapped(r)
+            r.origin = NSPoint(x: m.x-dragOffset.x, y: m.y-dragOffset.y); rectGlobal = r
         } else if dragMode == 2, let r = rectGlobal {
             // anchor = opposite corner
             let anchors = [NSPoint(x:r.maxX,y:r.maxY),NSPoint(x:r.minX,y:r.maxY),
@@ -617,6 +620,7 @@ final class SelectionView: NSView {
         needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
+        if dragMode == 1, let r = rectGlobal { rectGlobal = snapped(r) }
         if dragMode == 0, let s = startGlobal {
             let rect = constrainedRect(from: s, to: NSEvent.mouseLocation)
             startGlobal = nil; currentGlobal = nil
